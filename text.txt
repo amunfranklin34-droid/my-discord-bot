@@ -1,0 +1,237 @@
+import os
+import sqlite3
+import asyncio
+import time
+import random
+import discord
+from discord.ext import commands
+from discord import app_commands
+
+# ==========================
+# CONFIGURATION & INTENTS
+# ==========================
+TOKEN = os.environ.get('DISCORD_TOKEN')
+
+intents = discord.Intents.default()
+intents.members = True  
+intents.message_content = True  
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# ==========================
+# RENDER SAFE STORAGE DATABASE
+# ==========================
+# We store the database file in Render's permanent disk directory if available
+DB_DIR = "/data" if os.path.exists("/data") else "."
+DB_PATH = os.path.join(DB_DIR, "points.db")
+
+def db_init():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        points INTEGER DEFAULT 0,
+        milestone_50_hit INTEGER DEFAULT 0
+    )""")
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS daily_activity (
+        user_id INTEGER PRIMARY KEY,
+        message_count INTEGER DEFAULT 0,
+        last_active_date TEXT DEFAULT ''
+    )""")
+    conn.commit()
+    conn.close()
+
+def db_get_points(user_id: int) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT points FROM users WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    if row is None:
+        cursor.execute("INSERT INTO users (user_id, points) VALUES (?, ?)", (user_id, 0))
+        conn.commit()
+        conn.close()
+        return 0
+    conn.close()
+    return row[0]
+
+def db_process_chat_message(user_id: int) -> dict:
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    current_date = time.strftime("%Y-%m-%d")
+    
+    cursor.execute("SELECT message_count, last_active_date FROM daily_activity WHERE user_id = ?", (user_id,))
+    daily_row = cursor.fetchone()
+    
+    if daily_row is None:
+        cursor.execute("INSERT INTO daily_activity (user_id, message_count, last_active_date) VALUES (?, ?, ?)", (user_id, 1, current_date))
+        msg_count = 1
+    else:
+        msg_count, last_date = daily_row
+        if last_date != current_date:
+            msg_count = 1
+            cursor.execute("UPDATE daily_activity SET message_count = 1, last_active_date = ? WHERE user_id = ?", (current_date, user_id))
+        else:
+            msg_count += 1
+            cursor.execute("UPDATE daily_activity SET message_count = ? WHERE user_id = ?", (msg_count, user_id))
+            
+    conn.commit()
+    points_awarded = False
+    milestone_hit = False
+    
+    if msg_count == 5:
+        cursor.execute("SELECT points FROM users WHERE user_id = ?", (user_id,))
+        user_row = cursor.fetchone()
+        current_points = 0 if user_row is None else user_row[0]
+        new_points = current_points + 15
+        
+        cursor.execute("INSERT INTO users (user_id, points) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET points = ?", (user_id, new_points, new_points))
+        points_awarded = True
+        
+        cursor.execute("SELECT milestone_50_hit FROM users WHERE user_id = ?", (user_id,))
+        m_row = cursor.fetchone()
+        already_hit = m_row[0] if m_row else 0
+        
+        if new_points >= 50 and not already_hit:
+            cursor.execute("UPDATE users SET milestone_50_hit = 1 WHERE user_id = ?", (user_id,))
+            milestone_hit = True
+            
+    conn.commit()
+    conn.close()
+    return {"count": msg_count, "points_awarded": points_awarded, "milestone_hit": milestone_hit}
+
+def db_add_points(user_id: int, amount: int):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    current = db_get_points(user_id)
+    cursor.execute("INSERT INTO users (user_id, points) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET points = ?", (user_id, current + amount, current + amount))
+    conn.commit()
+    conn.close()
+
+def db_reset_counter(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE daily_activity SET message_count = 0 WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+def db_get_leaderboard():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id, points FROM users ORDER BY points DESC LIMIT 5")
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+db_init()
+
+# ==========================
+# BOT STARTUP
+# ==========================
+@bot.event
+async def on_ready():
+    print(f"🔄 Syncing commands...")
+    try:
+        await bot.tree.sync()
+        print(f"✅ Successfully synced slash commands globally!")
+    except Exception as e:
+        print(f"❌ Failed to sync commands: {e}")
+    print(f"🚀 Logged in and active as {bot.user}")
+
+# ==========================
+# CHAT LISTENERS
+# ==========================
+@bot.event
+async def on_message(message):
+    if message.author.bot:
+        return
+
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, db_process_chat_message, message.author.id)
+    
+    if result["points_awarded"]:
+        embed = discord.Embed(
+            title="☀️ Daily Chat Goal Completed!",
+            description=f"Great job keeping the chat alive, {message.author.mention}! That's 5 messages today.",
+            color=discord.Color.green()
+        )
+        embed.add_field(name="Reward Added", value="🪙 **+15 Points**", inline=False)
+        await message.channel.send(embed=embed)
+        
+    if result["milestone_hit"]:
+        embed = discord.Embed(
+            title="🎉 Major Milestone Unlocked! 🎉",
+            description=f"Let's celebrate! {message.author.mention} just crossed **50 total points** for the first time ever! 👑",
+            color=discord.Color.purple()
+        )
+        embed.set_thumbnail(url=message.author.display_avatar.url)
+        await message.channel.send(embed=embed)
+
+    await bot.process_commands(message)
+
+# ==========================
+# SLASH COMMANDS
+# ==========================
+@bot.tree.command(name="reset-chat-counter", description="Reset a user's daily chat message count to 0 (Admin Only).")
+@app_commands.checks.has_permissions(administrator=True)
+async def reset_chat_counter(interaction: discord.Interaction, user: discord.Member):
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, db_reset_counter, user.id)
+    await interaction.response.send_message(f"🔄 Reset the daily chat message counter for {user.mention} to 0!", ephemeral=True)
+
+@bot.tree.command(name="points", description="Check your current point balance.")
+async def points(interaction: discord.Interaction):
+    loop = asyncio.get_event_loop()
+    total = await loop.run_in_executor(None, db_get_points, interaction.user.id)
+    embed = discord.Embed(title="✨ Point Balance", description=f"Welcome back, {interaction.user.mention}!", color=discord.Color.gold())
+    embed.add_field(name="Current Balance", value=f"🪙 **{total:,}** points", inline=False)
+    embed.set_thumbnail(url=interaction.user.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="add-points", description="Add points to a server member (Admin Only).")
+@app_commands.checks.has_permissions(administrator=True)
+async def add_points_command(interaction: discord.Interaction, user: discord.Member, amount: int):
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, db_add_points, user.id, amount)
+    embed = discord.Embed(title="✅ Points Administered", color=discord.Color.green())
+    embed.add_field(name="Recipient", value=user.mention, inline=True)
+    embed.add_field(name="Amount Added", value=f"🪙 **{amount:,}**", inline=True)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="leaderboard", description="View the top 5 highest scoring players.")
+async def leaderboard(interaction: discord.Interaction):
+    loop = asyncio.get_event_loop()
+    rows = await loop.run_in_executor(None, db_get_leaderboard)
+    if not rows:
+        await interaction.response.send_message("Nobody has any points yet!")
+        return
+    embed = discord.Embed(title="🏆 Server Leaderboard", description="The top 5 point-holders in the community!", color=discord.Color.blue())
+    leaderboard_text = ""
+    medals = ["🥇", "🥈", "🥉", "✨", "✨"]
+    for i, (user_id, points) in enumerate(rows):
+        user = bot.get_user(user_id)
+        if user is None:
+            try: user = await bot.fetch_user(user_id)
+            except: name = f"User ({user_id})"
+            else: name = user.name
+        else: name = user.name
+        leaderboard_text += f"{medals[i]} **#{i+1}** | {name} — `🪙 {points:,}` points\n"
+    embed.add_field(name="Rankings", value=leaderboard_text, inline=False)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="coinflip", description="Wager your points on a coin flip!")
+@app_commands.choices(choice=[app_commands.Choice(name="Heads", value="heads"), app_commands.Choice(name="Tails", value="tails")])
+async def coinflip(interaction: discord.Interaction, choice: app_commands.Choice[str], bet: int):
+    if bet <= 0:
+        await interaction.response.send_message("❌ You must bet a positive number of points!", ephemeral=True)
+        return
+    loop = asyncio.get_event_loop()
+    current_balance = await loop.run_in_executor(None, db_get_points, interaction.user.id)
+    if current_balance < bet:
+        await interaction.response.send_message(f"❌ You don't have enough points! Your balance is only `🪙 {current_balance}`.", ephemeral=True)
+        return
+    result = random.choice(["heads", "tails"])
+    won = (choice.value == result)
+    if won:
+        await loop.run_in_executor(None, db_add_points, interaction.user.id, bet)
+        new_bal = current_balance + bet
